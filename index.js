@@ -1,55 +1,126 @@
-import express from "express";
-import dotenv from "dotenv";
-import cors from "cors";
-import { Configuration, PlaidApi, PlaidEnvironments } from "plaid";
+require("dotenv").config();
+const express = require("express");
+const cors = require("cors");
+const { Configuration, PlaidApi, PlaidEnvironments } = require("plaid");
 
-dotenv.config();
 const app = express();
 app.use(cors());
 app.use(express.json());
 
+// -----------------------------
+// Configure Plaid client
+// -----------------------------
 const config = new Configuration({
-  basePath: PlaidEnvironments[process.env.PLAID_ENV],
+  basePath: PlaidEnvironments[process.env.PLAID_ENV || "sandbox"],
   baseOptions: {
     headers: {
       "PLAID-CLIENT-ID": process.env.PLAID_CLIENT_ID,
       "PLAID-SECRET": process.env.PLAID_SECRET,
-    }
+    },
+  },
+});
+const plaidClient = new PlaidApi(config);
+
+// -----------------------------
+// Step 1: Create link token
+// -----------------------------
+async function handleCreateLinkToken(req, res) {
+  try {
+    const response = await plaidClient.linkTokenCreate({
+      user: { client_user_id: "user-id-123" },
+      client_name: "Budget Tracker",
+      products: ["transactions"],
+      country_codes: ["US"],
+      language: "en",
+    });
+    console.log("✅ Plaid link token created:", response.data.link_token);
+    res.json({ link_token: response.data.link_token });
+  } catch (err) {
+    console.error("❌ Error creating link token:", err.response?.data || err.message);
+    res.status(500).json({ error: err.response?.data || err.message });
+  }
+}
+
+// Make sure **both GET and POST** point to the same function
+app.get("/api/create_link_token", handleCreateLinkToken);
+app.post("/api/create_link_token", handleCreateLinkToken);
+
+async function handleCreateLinkToken(req, res) {
+  try {
+    const response = await plaidClient.linkTokenCreate({
+      user: { client_user_id: "user-id-123" },
+      client_name: "Budget Tracker",
+      products: ["transactions"],
+      country_codes: ["US"],
+      language: "en",
+    });
+    console.log("✅ Link token created:", response.data.link_token);
+    res.json({ link_token: response.data.link_token });
+  } catch (err) {
+    console.error("❌ Plaid error:", err);
+    res.status(500).json({ error: err.message });
+  }
+}
+
+
+// -----------------------------
+// Step 2: Exchange public token
+// -----------------------------
+let ACCESS_TOKEN = null;
+
+app.post("/api/exchange_public_token", async (req, res) => {
+  try {
+    const { public_token } = req.body;
+    if (!public_token) return res.status(400).json({ error: "Missing public_token" });
+
+    const response = await plaidClient.itemPublicTokenExchange({ public_token });
+    ACCESS_TOKEN = response.data.access_token;
+
+    console.log("✅ Received access token:", ACCESS_TOKEN);
+    res.json({ access_token: ACCESS_TOKEN });
+  } catch (err) {
+    console.error("❌ Error exchanging public token:", err.response?.data || err.message);
+    res.status(500).json({ error: err.response?.data || err.message });
   }
 });
 
-const plaid = new PlaidApi(config);
+// -----------------------------
+// Step 3: Fetch transactions
+// -----------------------------
+app.get("/api/transactions", async (req, res) => {
+  try {
+    if (!ACCESS_TOKEN) return res.status(400).json({ error: "No access token yet" });
 
-// STEP 1: Create link_token
-app.post("/create_link_token", async (req, res) => {
-  const response = await plaid.linkTokenCreate({
-    user: { client_user_id: "user123" },
-    client_name: "Budget App",
-    products: ["transactions"],
-    country_codes: ["US"],
-    language: "en",
-  });
-  res.json(response.data);
+    const startDate = "2023-01-01";
+    const endDate = new Date().toISOString().split("T")[0];
+
+    const response = await plaidClient.transactionsGet({
+      access_token: ACCESS_TOKEN,
+      start_date: startDate,
+      end_date: endDate,
+      options: { count: 20, offset: 0 },
+    });
+
+    const txns = response.data.transactions.map((t) => ({
+      id: t.transaction_id,
+      name: t.name,
+      amount: t.amount,
+      date: t.date,
+      category: t.category ? t.category.join(", ") : "Other",
+    }));
+
+    console.log(`✅ Sent ${txns.length} transactions`);
+    res.json(txns);
+  } catch (err) {
+    console.error("❌ Error fetching transactions:", err.response?.data || err.message);
+    res.status(500).json({ error: err.response?.data || err.message });
+  }
 });
 
-// STEP 2: Exchange public_token for access_token
-app.post("/exchange_public_token", async (req, res) => {
-  const { public_token } = req.body;
-  const response = await plaid.itemPublicTokenExchange({ public_token });
-  res.json({
-    access_token: response.data.access_token,
-  });
+// -----------------------------
+// Start server on all interfaces
+// -----------------------------
+const PORT = process.env.PORT || 5000;
+app.listen(PORT, "localhost", () => {
+  console.log(`🚀 Server running on port ${PORT}`);
 });
-
-// STEP 3: Pull transactions
-app.post("/transactions", async (req, res) => {
-  const { access_token } = req.body;
-  const response = await plaid.transactionsGet({
-    access_token,
-    start_date: "2024-01-01",
-    end_date: "2024-12-31",
-  });
-  res.json(response.data.transactions);
-});
-
-app.listen(3000, () => console.log("Backend running on :3000"));
